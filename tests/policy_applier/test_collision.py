@@ -1,4 +1,5 @@
-"""Unit tests for collision rules and the in-pass collision stop."""
+"""Unit tests for collision rules, the in-pass collision stop and the
+resolution between the forward and the backward pass."""
 
 import pandas as pd
 import pytest
@@ -10,7 +11,9 @@ from policy_applier.handler_utils.collision import (
     policy_key,
     time_windows_overlap,
 )
+from policy_applier.handler_utils.handler import source_bundles
 from policy_applier.handler_utils.policy_defaults import FIRE_HYDRANT_POLICY
+from policy_applier.handler_utils.resolution import resolve_passes
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri"]
 
@@ -190,6 +193,26 @@ def events(*rows: tuple) -> pd.DataFrame:
     )
 
 
+def no_arrow(loc: str, policy: dict, source: str) -> list[tuple]:
+    """A sign without an arrow: applies both ways, by inference."""
+    return [
+        ("arrow", loc, policy, Direction.TOWARD, source, False, False),
+        ("arrow", loc, policy, Direction.AWAY, source, False, False),
+    ]
+
+
+def resolved(ev: pd.DataFrame) -> dict[str, list[str]]:
+    """Both passes plus their resolution, as in `process_single_blockface`."""
+    fwd = run_policy_pass(ev)
+    rev = ev.iloc[::-1].reset_index(drop=True)
+    rev["direction"] = rev["direction"].replace(
+        {Direction.TOWARD: Direction.AWAY, Direction.AWAY: Direction.TOWARD}
+    )
+    bwd = run_policy_pass(rev)
+    order = ev.loc[ev["type"] == "segment", "id"].tolist()
+    return coverage(resolve_passes(fwd, bwd, order, source_bundles(ev)))
+
+
 def coverage(df: pd.DataFrame) -> dict[str, list[str]]:
     out: dict[str, list[str]] = {}
     for segment, policy in zip(df["segment"], df["policy"], strict=True):
@@ -257,3 +280,118 @@ class TestRunPolicyPass:
         cov = coverage(run_policy_pass(ev))
         assert policy_key(meter) in cov["s1"]
         assert policy_key(NO_PARKING) not in cov["s1"]
+
+
+class TestResolvePasses:
+    def test_explicit_arrow_beats_no_arrow_sign_downstream(self) -> None:
+        # No stopping -> then a 2-hr sign without an arrow: between them the
+        # forward pass brings no stopping and the backward pass 2-hr.
+        ev = events(
+            ("seg", "before"),
+            ("arrow", "L1", NO_STOPPING, AWAY, "s1"),
+            ("seg", "between"),
+            no_arrow("L2", TWO_HOUR, "s2"),
+            ("seg", "after"),
+        )
+        cov = resolved(ev)
+        assert cov["between"] == [policy_key(NO_STOPPING)]
+        assert cov["after"] == [policy_key(TWO_HOUR)]
+        assert "before" not in cov
+
+    def test_explicit_arrow_beats_no_arrow_sign_upstream(self) -> None:
+        # 2-hr without an arrow, then <- no stopping: the explicit arrow wins
+        # even though the 2-hr sign comes first in traffic order.
+        ev = events(
+            ("seg", "before"),
+            no_arrow("L1", TWO_HOUR, "s1"),
+            ("seg", "between"),
+            ("arrow", "L2", NO_STOPPING, TOWARD, "s2"),
+            ("seg", "after"),
+        )
+        cov = resolved(ev)
+        assert cov["between"] == [policy_key(NO_STOPPING)]
+        assert cov["before"] == [policy_key(TWO_HOUR)]
+
+    def test_traffic_order_breaks_ties_between_explicit_arrows(self) -> None:
+        ev = events(
+            ("arrow", "L1", NO_PARKING, AWAY, "s1"),
+            ("seg", "between"),
+            ("arrow", "L2", TWO_HOUR, TOWARD, "s2"),
+        )
+        assert resolved(ev)["between"] == [policy_key(NO_PARKING)]
+
+    def test_traffic_order_breaks_ties_between_no_arrow_signs(self) -> None:
+        ev = events(
+            no_arrow("L1", TWO_HOUR, "s1"),
+            ("seg", "between"),
+            no_arrow("L2", NO_PARKING, "s2"),
+        )
+        assert resolved(ev)["between"] == [policy_key(TWO_HOUR)]
+
+    def test_stricter_wins_at_the_same_pole(self) -> None:
+        ev = events(
+            ("arrow", "L1", TWO_HOUR, AWAY, "s1"),
+            ("arrow", "L1", NO_STOPPING, AWAY, "s2"),
+            ("seg", "s0"),
+        )
+        assert resolved(ev)["s0"] == [policy_key(NO_STOPPING)]
+
+    def test_same_sign_policies_coexist(self) -> None:
+        ev = events(
+            ("arrow", "L1", RES_ONLY, AWAY, "s1"),
+            ("arrow", "L1", TWO_HOUR_EXCEPT_RES, AWAY, "s1"),
+            ("seg", "s0"),
+        )
+        assert len(resolved(ev)["s0"]) == 2
+
+    def test_sign_beats_meter(self) -> None:
+        meter = TWO_HOUR | {"rules": [{"activity": "parking", "rate": {"rate": 200}}]}
+        ev = events(
+            ("arrow", "L1", meter, AWAY, "m1", True),
+            ("seg", "metered"),
+            ("arrow", "L2", NO_PARKING, AWAY, "s1"),
+            ("seg", "both"),
+            ("arrow", "L3", meter, TOWARD, "m1", True),
+        )
+        cov = resolved(ev)
+        assert cov["metered"] == [policy_key(meter)]
+        assert cov["both"] == [policy_key(NO_PARKING)]
+
+    def test_meter_beats_parking_allowance(self) -> None:
+        # A time-limit plate restating the meter: the meter keeps its rate.
+        meter = TWO_HOUR | {"rules": [{"activity": "parking", "rate": {"rate": 200}}]}
+        ev = events(
+            ("arrow", "L1", meter, AWAY, "m1", True),
+            ("seg", "metered"),
+            ("arrow", "L2", TWO_HOUR, AWAY, "s1"),
+            ("seg", "both"),
+            ("arrow", "L3", meter, TOWARD, "m1", True),
+            ("seg", "after"),
+        )
+        cov = resolved(ev)
+        assert cov["both"] == [policy_key(meter)]
+        assert cov["after"] == [policy_key(TWO_HOUR)]
+
+    def test_user_specific_parking_beats_meter(self) -> None:
+        meter = TWO_HOUR | {"rules": [{"activity": "parking", "rate": {"rate": 200}}]}
+        accessible = {
+            "rules": [{"activity": "parking", "user_classes": ["accessible"]}],
+            "priority": 60,
+        }
+        ev = events(
+            ("arrow", "L1", meter, AWAY, "m1", True),
+            ("arrow", "L1", accessible, AWAY, "s1"),
+            ("seg", "both"),
+            ("arrow", "L2", meter, TOWARD, "m1", True),
+        )
+        assert resolved(ev)["both"] == [policy_key(accessible)]
+
+    def test_overlays_are_kept(self) -> None:
+        ev = events(
+            ("arrow", "L1", TWO_HOUR, AWAY, "s1"),
+            ("seg", "s0"),
+            no_arrow("L2", STREET_CLEANING, "s2"),
+            ("seg", "s1"),
+        )
+        cov = resolved(ev)
+        assert cov["s0"] == sorted([policy_key(TWO_HOUR), policy_key(STREET_CLEANING)])

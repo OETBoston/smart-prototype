@@ -28,6 +28,7 @@ from policy_applier.handler_utils.handler import (
     run_pass,
     source_bundles,
 )
+from policy_applier.handler_utils.resolution import resolve_pass_rows
 
 # Session settings
 load_dotenv()
@@ -177,14 +178,16 @@ def process_single_blockface(
         return policies.
 
     With `stop_on_collision`, an active policy stops at the first sign of a
-    colliding policy (see `handler_utils.collision`).
+    colliding policy (see `handler_utils.collision`), and policies arriving
+    from opposite directions are resolved so that no segment keeps a colliding
+    pair (see `handler_utils.resolution`).
 
     Args:
         df_block: Segments of one blockface, ordered by segment_seq.
         df_location_policies: From `prepare_location_policies`, or its
             `build_location_index` (much faster when processing many blocks).
         feature_lookup: Non-sign feature type per asset location.
-        stop_on_collision: Stop active policies at colliding signs.
+        stop_on_collision: Stop and resolve colliding policies.
 
     Returns:
         list: List of dicts with segment_id and policy_list for each segment.
@@ -223,7 +226,12 @@ def _process_block_rows(
 
     # 3. Merge the passes
     segment_order = [row["segment_id"] for row in rows]
-    merged = [r for r in fwd + bwd if r["policy"] is not None]
+    if stop_on_collision:
+        # Policies arriving from both directions may meet: resolve by arrow
+        # explicitness, then traffic order (see handler_utils.resolution).
+        merged = resolve_pass_rows(fwd, bwd, segment_order, bundles)
+    else:
+        merged = [r for r in fwd + bwd if r["policy"] is not None]
 
     if not merged:
         return []
