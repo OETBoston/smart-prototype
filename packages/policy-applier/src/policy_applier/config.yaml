@@ -14,6 +14,9 @@ source_jobs:
 # Whether to include underlying "Parking Anytime (all users)" policy
 default_parking_anytime: false
 
+# Stop an active policy at the first sign of a colliding policy
+stop_on_collision: true
+
 # Local output for debugging
 write_to_csv: false
 csv_file_path: "curb_policy_output.csv"

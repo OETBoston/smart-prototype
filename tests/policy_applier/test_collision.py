@@ -1,6 +1,8 @@
-"""Unit tests for collision rules."""
+"""Unit tests for collision rules and the in-pass collision stop."""
 
+import pandas as pd
 import pytest
+from policy_applier.handler_utils import Direction, run_policy_pass
 from policy_applier.handler_utils.collision import (
     are_complements,
     is_overlay,
@@ -159,3 +161,99 @@ class TestCollide:
     def test_pairs(self, a: dict, b: dict, expected: bool) -> None:
         assert policies_collide(a, b) is expected
         assert policies_collide(b, a) is expected
+
+
+def events(*rows: tuple) -> pd.DataFrame:
+    """Rows: ("seg", id) or ("arrow", loc, policy, direction, source[, fixed[,
+    explicit]]); a list of rows (see `no_arrow`) is flattened."""
+    records = []
+    flat = [r for row in rows for r in (row if isinstance(row, list) else [row])]
+    for row in flat:
+        if row[0] == "seg":
+            records.append(["segment", row[1], None, None, None, False, False])
+        else:
+            _, loc, policy, direction, source, *rest = row
+            fixed = bool(rest and rest[0])
+            explicit = rest[1] if len(rest) > 1 else True
+            records.append(["arrow", loc, policy, direction, source, fixed, explicit])
+    return pd.DataFrame(
+        records,
+        columns=[
+            "type",
+            "id",
+            "policy",
+            "direction",
+            "source",
+            "fixed_extent",
+            "explicit",
+        ],
+    )
+
+
+def coverage(df: pd.DataFrame) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for segment, policy in zip(df["segment"], df["policy"], strict=True):
+        out.setdefault(segment, []).append(policy_key(policy))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+AWAY, TOWARD = Direction.AWAY, Direction.TOWARD
+
+
+class TestRunPolicyPass:
+    def test_closing_sign_from_another_reading_closes(self) -> None:
+        ev = events(
+            ("arrow", "L1", with_id(TWO_HOUR, "a"), AWAY, "s1"),
+            ("seg", "s0"),
+            ("arrow", "L2", with_id(TWO_HOUR, "b"), TOWARD, "s2"),
+            ("seg", "s1"),
+        )
+        for flag in (False, True):
+            cov = coverage(run_policy_pass(ev, stop_on_collision=flag))
+            assert cov == {"s0": [policy_key(TWO_HOUR)]}
+
+    def test_open_ended_policy_stops_at_colliding_sign(self) -> None:
+        ev = events(
+            ("arrow", "L1", NO_PARKING, AWAY, "s1"),
+            ("seg", "s0"),
+            ("arrow", "L2", TWO_HOUR, AWAY, "s2"),
+            ("seg", "s1"),
+        )
+        on = coverage(run_policy_pass(ev, stop_on_collision=True))
+        off = coverage(run_policy_pass(ev, stop_on_collision=False))
+        assert on["s1"] == [policy_key(TWO_HOUR)]
+        assert off["s1"] == sorted([policy_key(NO_PARKING), policy_key(TWO_HOUR)])
+
+    def test_overlay_does_not_stop(self) -> None:
+        ev = events(
+            ("arrow", "L1", TWO_HOUR, AWAY, "s1"),
+            ("arrow", "L2", STREET_CLEANING, AWAY, "s2"),
+            ("seg", "s0"),
+        )
+        cov = coverage(run_policy_pass(ev))
+        assert policy_key(TWO_HOUR) in cov["s0"]
+
+    def test_bundle_restated_by_one_policy_does_not_stop(self) -> None:
+        # Sign s1 emits both halves; a later sign repeats only one of them.
+        ev = events(
+            ("arrow", "L1", RES_ONLY, AWAY, "s1"),
+            ("arrow", "L1", TWO_HOUR_EXCEPT_RES | {"time_spans": RES_SPAN}, AWAY, "s1"),
+            ("seg", "s0"),
+            ("arrow", "L2", with_id(RES_ONLY, "x"), AWAY, "s2"),
+            ("seg", "s1"),
+        )
+        cov = coverage(run_policy_pass(ev))
+        assert len(cov["s1"]) == 2
+
+    def test_meter_is_neither_stopped_nor_stops(self) -> None:
+        meter = TWO_HOUR | {"rules": [{"activity": "parking", "rate": {"rate": 200}}]}
+        ev = events(
+            ("arrow", "L1", meter, AWAY, "m1", True),
+            ("arrow", "L1", NO_PARKING, AWAY, "s1"),
+            ("seg", "s0"),
+            ("arrow", "L2", ONE_HOUR, AWAY, "s2"),
+            ("seg", "s1"),
+        )
+        cov = coverage(run_policy_pass(ev))
+        assert policy_key(meter) in cov["s1"]
+        assert policy_key(NO_PARKING) not in cov["s1"]

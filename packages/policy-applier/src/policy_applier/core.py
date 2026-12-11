@@ -1,4 +1,7 @@
 import json
+import math
+from collections.abc import Hashable, Mapping
+from typing import Any
 
 import geopandas as gpd
 import pandas as pd
@@ -15,8 +18,15 @@ from policy_applier.db_utils import (
 from policy_applier.handler_utils import (
     PARKING_ANYTIME_POLICY,
     Direction,
-    generate_event_log,
-    run_policy_pass,
+)
+from policy_applier.handler_utils.collision import policy_key
+from policy_applier.handler_utils.handler import (
+    LocationPolicy,
+    build_events,
+    build_location_index,
+    reverse_events,
+    run_pass,
+    source_bundles,
 )
 
 # Session settings
@@ -31,15 +41,16 @@ def prepare_location_policies(
     df_sign_policies: pd.DataFrame,
     df_meter_policies: pd.DataFrame,
     df_nonsign_features: pd.DataFrame,
-) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+) -> tuple[pd.DataFrame, dict]:
     """Prepare location-policy dataframe by joining signs/meters with their
     policies and creating a unified policy lookup.
-    Also prepares geometry lookup and non-sign feature lookup.
+    Also prepares the non-sign feature lookup.
 
     Returns:
     - df_location_policies: DataFrame with asset_location_id, location,
-        policy_id, policy_json, policy_arrow
-    - df_geom: DataFrame with id and geometry for segments and asset locations
+        policy_id, policy_json, policy_arrow, source_id (the sign or meter
+        policy that emitted the policy; policies of one source form a bundle),
+        fixed_extent (True for meters)
     - feature_lookup: Dict mapping feature_location to feature_type for
         non-sign features
     """
@@ -47,18 +58,6 @@ def prepare_location_policies(
     feature_lookup = df_nonsign_features.set_index("feature_location")[
         "feature_type"
     ].to_dict()
-
-    # Prepare Geometry Lookup
-    df_geom = pd.concat(
-        [
-            df_segments[["segment_id", "geography"]].rename(
-                columns={"segment_id": "id", "geography": "geometry"}
-            ),
-            df_asset_locations[["asset_location_id", "location"]].rename(
-                columns={"asset_location_id": "id", "location": "geometry"}
-            ),
-        ]
-    )
 
     # Join sign and policy information
     df_location_signs = pd.merge(
@@ -78,8 +77,10 @@ def prepare_location_policies(
             "sign_policy_id",
             "policy_json",
             "policy_arrow",
+            "sign_id",
         ]
-    ]
+    ].rename(columns={"sign_id": "source_id"})
+    df_location_sign_policies["fixed_extent"] = False
 
     # Join meter and meter policy information
     df_location_meter_policies_start = pd.merge(
@@ -106,6 +107,12 @@ def prepare_location_policies(
         [df_location_meter_policies_start, df_location_meter_policies_end],
         ignore_index=True,
     )
+    df_location_meter_policies["source_id"] = df_location_meter_policies[
+        "meter_policy_id"
+    ]
+    # Meter zones are given by their start and end locations, not inferred
+    # from arrows, so collisions never stop them.
+    df_location_meter_policies["fixed_extent"] = True
     df_location_meter_policies = df_location_meter_policies[
         [
             "asset_location_id",
@@ -113,6 +120,8 @@ def prepare_location_policies(
             "meter_policy_id",
             "policy_json",
             "policy_arrow",
+            "source_id",
+            "fixed_extent",
         ]
     ]
 
@@ -124,7 +133,7 @@ def prepare_location_policies(
         ],
         ignore_index=True,
     )
-    return df_location_policies, df_geom, feature_lookup
+    return df_location_policies, feature_lookup
 
 
 def validate_blockface(df_block: gpd.GeoDataFrame, blockface_id: str) -> None:
@@ -148,83 +157,130 @@ def validate_blockface(df_block: gpd.GeoDataFrame, blockface_id: str) -> None:
         )
 
 
+SEGMENT_COLUMNS = [
+    "segment_id",
+    "blockface_id",
+    "segment_seq",
+    "is_left_side_oneway",
+    "upstream_loc_list",
+    "downstream_loc_list",
+]
+
+
 def process_single_blockface(
-    df_block: gpd.GeoDataFrame,
-    df_location_policies: pd.DataFrame,
-    df_geom: pd.DataFrame,
+    df_block: pd.DataFrame,
+    df_location_policies: "pd.DataFrame | Mapping[Any, list[LocationPolicy]]",
     feature_lookup: dict,
+    stop_on_collision: bool = True,
 ) -> list[dict]:
     """Process a single blockface through forward/backward passes and
         return policies.
 
+    With `stop_on_collision`, an active policy stops at the first sign of a
+    colliding policy (see `handler_utils.collision`).
+
+    Args:
+        df_block: Segments of one blockface, ordered by segment_seq.
+        df_location_policies: From `prepare_location_policies`, or its
+            `build_location_index` (much faster when processing many blocks).
+        feature_lookup: Non-sign feature type per asset location.
+        stop_on_collision: Stop active policies at colliding signs.
+
     Returns:
         list: List of dicts with segment_id and policy_list for each segment.
     """
-    blockface_results = []
-    is_left_side_oneway = df_block["is_left_side_oneway"].iloc[0]
+    index = (
+        build_location_index(df_location_policies)
+        if isinstance(df_location_policies, pd.DataFrame)
+        else df_location_policies
+    )
+    return _process_block_rows(
+        df_block.to_dict("records"), index, feature_lookup, stop_on_collision
+    )
 
+
+def _priority_sort_key(priority: object) -> tuple[bool, float]:
+    missing = priority is None or (isinstance(priority, float) and math.isnan(priority))
+    return (missing, 0.0 if missing else float(priority))
+
+
+def _process_block_rows(
+    rows: list[dict],
+    location_index: Mapping[Any, list[LocationPolicy]],
+    feature_lookup: Mapping[Hashable, str],
+    stop_on_collision: bool,
+) -> list[dict]:
+    """`process_single_blockface` on segment row dicts ordered by segment_seq."""
     # 1. Generate Log
-    df_events = generate_event_log(
-        df_block, df_location_policies, is_left_side_oneway, feature_lookup
+    events = build_events(
+        rows, location_index, bool(rows[0]["is_left_side_oneway"]), feature_lookup
     )
+    bundles = source_bundles(events) if stop_on_collision else {}
 
-    # 2. Attach Geometry and Projection (Mercator for distance calc)
-    df_events = pd.merge(df_events, df_geom, on="id", how="left")
-    gdf_events = gpd.GeoDataFrame(
-        df_events, geometry=df_events["geometry"], crs="EPSG:4326"
-    ).to_crs(epsg=3395)
+    # 2. Forward and backward passes
+    fwd = run_pass(events, stop_on_collision, bundles)
+    bwd = run_pass(reverse_events(events), stop_on_collision, bundles)
 
-    # 3. Forward Pass
-    df_fwd = run_policy_pass(gdf_events)
+    # 3. Merge the passes
+    segment_order = [row["segment_id"] for row in rows]
+    merged = [r for r in fwd + bwd if r["policy"] is not None]
 
-    # 4. Backward Pass
-    gdf_events_bwd = gdf_events.iloc[::-1].reset_index(drop=True)
-    gdf_events_bwd["direction"] = gdf_events_bwd["direction"].replace(
-        {Direction.TOWARD: Direction.AWAY, Direction.AWAY: Direction.TOWARD}
-    )
-    df_bwd = run_policy_pass(gdf_events_bwd)
+    if not merged:
+        return []
 
-    # 5. Merge and Resolve Distances
-    fwd_filtered = df_fwd[~pd.isna(df_fwd["policy"])].dropna(axis=1, how="all")
-    bwd_filtered = df_bwd[~pd.isna(df_bwd["policy"])].dropna(axis=1, how="all")
-    merged = pd.concat([fwd_filtered, bwd_filtered])
+    # 4. Same regulation read from different signs counts once (keeping its
+    # strictest priority); then order each segment's policies by priority.
+    best: dict[Hashable, dict[str, tuple]] = {seg: {} for seg in segment_order}
+    for i, row in enumerate(merged):
+        policy = row["policy"]
+        key = row.get("key") or policy_key(policy)
+        rank = (_priority_sort_key(row["priority"]), i)
+        current = best[row["segment"]].get(key)
+        if current is None or rank < current[0]:
+            best[row["segment"]][key] = (rank, policy, row["priority"])
 
-    if len(merged) == 0:
-        return blockface_results
-
-    merged["segment"] = pd.Categorical(
-        merged["segment"], categories=df_block["segment_id"], ordered=True
-    )
-
-    merged["policy_str"] = merged["policy"].apply(
-        lambda x: json.dumps(x, sort_keys=True)
-    )
-    merged = merged.sort_values(
-        by=["segment", "policy_str", "priority"]
-    ).drop_duplicates(subset=["segment", "policy_str"], keep="first")
-
-    merged = pd.merge(
-        pd.DataFrame({"segment": df_block["segment_id"]}),
-        merged,
-        on="segment",
-        how="left",
-    )
-
-    merged["policy"] = merged["policy"].where(pd.notna(merged["policy"]), None)
-
-    # 6. Format Policy JSON per segment
-    for segment_id in merged["segment"].unique():
-        seg_policies = merged[merged["segment"] == segment_id].sort_values(
-            by="priority"
+    results = []
+    for seg in segment_order:
+        entries = sorted(
+            (_priority_sort_key(priority), key, policy)
+            for key, (_, policy, priority) in best[seg].items()
         )
-        policy_list = [
-            row["policy"]
-            for _, row in seg_policies.iterrows()
-            if pd.notna(row["policy"])
-        ]
-        blockface_results.append({"segment_id": segment_id, "policy_list": policy_list})
+        results.append(
+            {"segment_id": seg, "policy_list": [policy for _, _, policy in entries]}
+        )
+    return results
 
-    return blockface_results
+
+def _check_block(blockface: Hashable, rows: list[dict]) -> None:
+    """Same checks as `validate_blockface`, on row dicts."""
+    if len({bool(r["is_left_side_oneway"]) for r in rows}) > 1:
+        raise ValueError(f"Blockface {blockface} contains mixed one-way side values!")
+    if [r["segment_seq"] for r in rows] != list(range(len(rows))):
+        raise ValueError(f"Sequence for {blockface} is broken or doesn't start at 0!")
+
+
+def _process_block(
+    blockface: Hashable,
+    rows: list[dict],
+    location_index: Mapping[Any, list[LocationPolicy]],
+    feature_lookup: Mapping[Hashable, str],
+    stop_on_collision: bool,
+) -> list[dict]:
+    # Handle empty blockfaces
+    if (
+        len(rows) == 1
+        and rows[0]["upstream_loc_list"] is None
+        and rows[0]["downstream_loc_list"] is None
+    ):
+        return [{"segment_id": rows[0]["segment_id"], "policy_list": []}]
+    # TODO: acceptable continue processing other blockfaces if one fails?
+    try:
+        return _process_block_rows(
+            rows, location_index, feature_lookup, stop_on_collision
+        )
+    except Exception as e:
+        logger.exception(f"Error processing blockface {blockface}: {e}")
+        return []
 
 
 def process_segment_policies(
@@ -235,6 +291,7 @@ def process_segment_policies(
     df_meter_policies: pd.DataFrame,
     df_nonsign_features: pd.DataFrame,
     default_parking_anytime: bool = False,
+    stop_on_collision: bool = True,
 ) -> pd.DataFrame | None:
     """Process all blockfaces to determine curb policies.
 
@@ -242,7 +299,7 @@ def process_segment_policies(
         pd.DataFrame: DataFrame with segment_id and policy_list columns,
             or None if no results.
     """
-    df_location_policies, df_geom, feature_lookup = prepare_location_policies(
+    df_location_policies, feature_lookup = prepare_location_policies(
         df_segments,
         df_signs,
         df_asset_locations,
@@ -250,41 +307,24 @@ def process_segment_policies(
         df_meter_policies,
         df_nonsign_features,
     )
+    location_index = build_location_index(df_location_policies)
 
-    all_blockface_results = []
+    # Segments grouped by blockface (in order of first appearance), each
+    # ordered by segment_seq
+    blocks: dict[Hashable, list[dict]] = {}
+    for row in pd.DataFrame(df_segments[SEGMENT_COLUMNS]).to_dict("records"):
+        blocks.setdefault(row["blockface_id"], []).append(row)
+    for blockface, rows in blocks.items():
+        rows.sort(key=lambda r: r["segment_seq"])
+        _check_block(blockface, rows)
 
-    for blockface in track(
-        df_segments["blockface_id"].unique(), description="processing blockfaces"
-    ):
-        df_block = df_segments[df_segments["blockface_id"] == blockface].reset_index(
-            drop=True
-        )
-        df_block = df_block.sort_values(by="segment_seq").reset_index(drop=True)
-
-        # Validate blockface
-        validate_blockface(df_block, blockface)
-
-        # Handle empty blockfaces
-        if len(df_block) == 1:
-            if (
-                df_block.iloc[0]["upstream_loc_list"] is None
-                and df_block.iloc[0]["downstream_loc_list"] is None
-            ):
-                all_blockface_results.append(
-                    {"segment_id": df_block.iloc[0]["segment_id"], "policy_list": []}
-                )
-                continue
-
-        # Process blockface and collect results
-        try:
-            results = process_single_blockface(
-                df_block, df_location_policies, df_geom, feature_lookup
+    all_blockface_results: list[dict] = []
+    for blockface, rows in track(blocks.items(), description="processing blockfaces"):
+        all_blockface_results.extend(
+            _process_block(
+                blockface, rows, location_index, feature_lookup, stop_on_collision
             )
-            all_blockface_results.extend(results)
-        # TODO: acceptable continue processing other blockfaces if one fails?
-        except Exception as e:
-            logger.exception(f"Error processing blockface {blockface}: {e}")
-            continue
+        )
 
     # Format Final Output
     if all_blockface_results:
@@ -349,6 +389,7 @@ def policy_applier(config: PolicyApplierConfig) -> None:
         df_meter_policies=df_meter_policies,
         df_nonsign_features=df_nonsign_features,
         default_parking_anytime=config.default_parking_anytime,
+        stop_on_collision=config.stop_on_collision,
     )
 
     # Write to database
