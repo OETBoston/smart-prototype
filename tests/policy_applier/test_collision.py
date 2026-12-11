@@ -1,0 +1,161 @@
+"""Unit tests for collision rules."""
+
+import pytest
+from policy_applier.handler_utils.collision import (
+    are_complements,
+    is_overlay,
+    policies_collide,
+    policy_key,
+    time_windows_overlap,
+)
+from policy_applier.handler_utils.policy_defaults import FIRE_HYDRANT_POLICY
+
+WEEKDAYS = ["mon", "tue", "wed", "thu", "fri"]
+
+NO_PARKING = {"rules": [{"activity": "no parking"}], "priority": 3}
+NO_STOPPING = {"rules": [{"activity": "no stopping"}], "priority": 1}
+TWO_HOUR = {
+    "rules": [{"activity": "parking", "max_stay": 2, "max_stay_unit": "hour"}],
+    "time_spans": [
+        {
+            "days_of_week": WEEKDAYS + ["sat"],
+            "time_of_day_start": "08:00",
+            "time_of_day_end": "18:00",
+        }
+    ],
+    "priority": 80,
+}
+ONE_HOUR = {
+    "rules": [{"activity": "parking", "max_stay": 1, "max_stay_unit": "hour"}],
+    "time_spans": TWO_HOUR["time_spans"],
+    "priority": 80,
+}
+RESIDENT_NIGHT = {
+    "rules": [{"activity": "parking", "user_classes": ["resident_permit"]}],
+    "time_spans": [{"time_of_day_start": "18:00", "time_of_day_end": "08:00"}],
+    "priority": 40,
+}
+STREET_CLEANING = {
+    "rules": [{"activity": "no parking"}],
+    "time_spans": [
+        {
+            "days_of_week": ["tue"],
+            "time_of_day_start": "02:00",
+            "time_of_day_end": "06:00",
+        }
+    ],
+    "priority": 35,
+}
+SNOW_EMERGENCY_TAGGED = {
+    "rules": [{"activity": "no parking", "purposes": ["emergency_use"]}],
+    "time_spans": [{"designated_period": "snow emergency"}],
+    "priority": 53,
+}
+RES_SPAN = [
+    {"days_of_week": WEEKDAYS, "time_of_day_start": "08:00", "time_of_day_end": "18:00"}
+]
+RES_ONLY = {
+    "rules": [{"activity": "parking", "user_classes": ["resident_permit"]}],
+    "time_spans": RES_SPAN,
+    "priority": 40,
+}
+TWO_HOUR_EXCEPT_RES = {
+    "rules": [
+        {
+            "activity": "parking",
+            "max_stay": 2,
+            "max_stay_unit": "hour",
+            "user_classes_except": ["resident_permit"],
+        }
+    ],
+    "time_spans": RES_SPAN,
+    "priority": 40,
+}
+
+
+def with_id(policy: dict, policy_id: str) -> dict:
+    return {**policy, "policy_id": policy_id}
+
+
+class TestPolicyKey:
+    def test_ignores_reading_ids_and_priority(self) -> None:
+        a = with_id(TWO_HOUR, "a") | {"priority": 80, "name": "x"}
+        b = with_id(TWO_HOUR, "b") | {"priority": 81}
+        assert policy_key(a) == policy_key(b)
+
+    def test_different_regulations_differ(self) -> None:
+        assert policy_key(TWO_HOUR) != policy_key(ONE_HOUR)
+
+
+class TestClassification:
+    @pytest.mark.parametrize(
+        "policy", [STREET_CLEANING, SNOW_EMERGENCY_TAGGED, FIRE_HYDRANT_POLICY]
+    )
+    def test_overlays(self, policy: dict) -> None:
+        assert is_overlay(policy)
+
+    @pytest.mark.parametrize(
+        "policy", [NO_PARKING, NO_STOPPING, TWO_HOUR, RES_ONLY, TWO_HOUR_EXCEPT_RES]
+    )
+    def test_base(self, policy: dict) -> None:
+        assert not is_overlay(policy)
+
+    def test_complements(self) -> None:
+        assert are_complements(RES_ONLY, TWO_HOUR_EXCEPT_RES)
+        assert not are_complements(RES_ONLY, TWO_HOUR)
+
+
+class TestTimeOverlap:
+    def test_wrapping_span_overlaps_morning(self) -> None:
+        morning = {
+            "time_spans": [{"time_of_day_start": "07:00", "time_of_day_end": "07:30"}]
+        }
+        assert time_windows_overlap(RESIDENT_NIGHT, morning)
+
+    def test_touching_ends_do_not_overlap(self) -> None:
+        assert not time_windows_overlap(TWO_HOUR, RESIDENT_NIGHT)
+
+    def test_sunday_night_wraps_into_monday(self) -> None:
+        sunday_night = {
+            "time_spans": [
+                {
+                    "days_of_week": ["sun"],
+                    "time_of_day_start": "22:00",
+                    "time_of_day_end": "02:00",
+                }
+            ]
+        }
+        monday_early = {
+            "time_spans": [
+                {
+                    "days_of_week": ["mon"],
+                    "time_of_day_start": "01:00",
+                    "time_of_day_end": "03:00",
+                }
+            ]
+        }
+        assert time_windows_overlap(sunday_night, monday_early)
+
+    def test_disjoint_months(self) -> None:
+        summer = {"time_spans": [{"months": [6, 7, 8]}]}
+        winter = {"time_spans": [{"months": [12, 1, 2]}]}
+        assert not time_windows_overlap(summer, winter)
+
+
+class TestCollide:
+    @pytest.mark.parametrize(
+        ("a", "b", "expected"),
+        [
+            (NO_PARKING, TWO_HOUR, True),
+            (TWO_HOUR, ONE_HOUR, True),
+            (NO_STOPPING, NO_PARKING, True),
+            (TWO_HOUR, RESIDENT_NIGHT, False),  # disjoint windows
+            (TWO_HOUR, STREET_CLEANING, False),  # overlay
+            (TWO_HOUR, FIRE_HYDRANT_POLICY, False),  # overlay despite priority 1
+            (RES_ONLY, TWO_HOUR_EXCEPT_RES, False),  # complements
+            (with_id(TWO_HOUR, "a"), with_id(TWO_HOUR, "b"), False),  # equivalent
+        ],
+    )
+    def test_pairs(self, a: dict, b: dict, expected: bool) -> None:
+        assert policies_collide(a, b) is expected
+        assert policies_collide(b, a) is expected
