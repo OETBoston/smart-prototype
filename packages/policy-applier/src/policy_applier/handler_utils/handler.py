@@ -271,11 +271,15 @@ def run_policy_pass(
     Policies are identified by their regulation (see `policy_key`), so a
     TOWARD arrow closes an equivalent policy opened by another sign.
 
-    Consecutive arrow events at the same location form one group, handled in
+    The arrow events between two segments form one group: every pole on a
+    segment boundary sits at the same point of the blockface, and the order
+    of locations within a boundary carries no meaning. A group is handled in
     order: TOWARD arrows close their policies; with `stop_on_collision`, every
     active policy that collides with any arrow of the group stops (policies
-    opened in the same group are exempt); then AWAY arrows open theirs, and
-    among colliding policies opened at the group the stricter one is kept.
+    opened in the same group are exempt, so a split pole, such as
+    "2 hr <-" next to "resident only ->", opens both sides); then AWAY arrows
+    open theirs, and among colliding policies opened at the group the stricter
+    one is kept.
 
     Args:
         events_df: Ordered 'segment' and 'arrow' events, as a DataFrame with
@@ -292,6 +296,10 @@ def run_policy_pass(
     """
     events = _as_events(events_df)
     return pd.DataFrame(run_pass(events, stop_on_collision), columns=PASS_COLUMNS)
+
+
+def _locations(group: list[dict]) -> str:
+    return ",".join(dict.fromkeys(str(g["id"]) for g in group))
 
 
 def run_pass(
@@ -315,7 +323,7 @@ def run_pass(
                 active_policies, group, bundles
             ):
                 logger.debug(
-                    f"Stopped {active_key} at location {group[0]['id']} "
+                    f"Stopped {active_key} at boundary {_locations(group)} "
                     f"(collides with {incoming_key})"
                 )
         opened = set()
@@ -333,16 +341,13 @@ def run_pass(
         if stop_on_collision and opened:
             for dropped, kept in _resolve_same_pole(active_policies, opened, bundles):
                 logger.debug(
-                    f"Dropped {dropped} at location {group[0]['id']} "
-                    f"(stricter {kept} opens at the same pole)"
+                    f"Dropped {dropped} at boundary {_locations(group)} "
+                    f"(stricter {kept} opens at the same boundary)"
                 )
 
     group: list[dict] = []
     for event in events:
         if event.type == "arrow":
-            if group and group[-1]["id"] != event.id:
-                flush(group)
-                group = []
             policy, key = _policy_and_key(event)
             group.append(
                 {

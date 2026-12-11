@@ -281,6 +281,30 @@ class TestRunPolicyPass:
         assert policy_key(meter) in cov["s1"]
         assert policy_key(NO_PARKING) not in cov["s1"]
 
+    @pytest.mark.parametrize("two_hour_first", [True, False])
+    def test_poles_on_one_boundary_act_as_one_split_pole(
+        self, two_hour_first: bool
+    ) -> None:
+        # Two poles on the same segment boundary: "<- 2 hr" on one, "no
+        # parking ->" on the other. Their order in the location list is
+        # arbitrary; either way 2-hr covers the segment before the boundary
+        # and no parking the segment after it.
+        poles = [
+            ("arrow", "L2", TWO_HOUR, TOWARD, "s2"),
+            ("arrow", "L3", NO_PARKING, AWAY, "s3"),
+        ]
+        ev = events(
+            ("arrow", "L1", NO_PARKING, TOWARD, "s1"),
+            ("seg", "before"),
+            *(poles if two_hour_first else poles[::-1]),
+            ("seg", "after"),
+        )
+        fwd = coverage(run_policy_pass(ev))
+        assert fwd == {"after": [policy_key(NO_PARKING)]}
+        rev = ev.iloc[::-1].reset_index(drop=True)
+        rev["direction"] = rev["direction"].replace({TOWARD: AWAY, AWAY: TOWARD})
+        assert coverage(run_policy_pass(rev)) == {"before": [policy_key(TWO_HOUR)]}
+
 
 class TestResolvePasses:
     def test_explicit_arrow_beats_no_arrow_sign_downstream(self) -> None:
