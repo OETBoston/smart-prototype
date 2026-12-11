@@ -17,3 +17,12 @@ BMAPS_PASSWORD=<your arcgis online password>
 # (sign-loader image_storage.backend: gcs, and the sign-reader when reading from GCS)
 GCS_TOKEN_PATH=<path to gcp service account json>
 GCS_PREFIX=<gs://bucket/path/prefix>
+
+# curb-explorer (all optional; defaults shown)
+# API_DB_NAME=cds                      # database holding vw_curb_zones / vw_curb_policies
+# API_DB_SCHEMA=chinatown_cds
+# STAGING_DB_NAME=cds                  # database holding assets, signs, images, sign_policies
+# STAGING_DB_SCHEMA=chinatown_cds
+# SIGN_READER_JOB_IDS=<uuid>,<uuid>    # restrict the asset layer to these sign-reader jobs
+# AWS_REGION=us-east-1                 # image URLs are presigned with the standard AWS credential chain
+# MAPBOX_TOKEN=pk.xxxx                 # Mapbox public token: Mapbox light/streets/satellite basemaps (falls back to Esri tiles)
