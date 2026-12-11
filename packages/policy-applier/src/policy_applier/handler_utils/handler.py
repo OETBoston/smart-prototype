@@ -211,7 +211,12 @@ def _as_events(events: "pd.DataFrame | Iterable[Event]") -> list[Event]:
 
 
 def source_bundles(events: "pd.DataFrame | Iterable[Event]") -> Dict[Any, set[str]]:
-    """Policy keys emitted by each source (sign or meter) in the event log."""
+    """Policy keys emitted by each source in the event log.
+
+    A source is a meter, or a sign and arrow pair (see `build_events`): the
+    policies read from one sign in one direction are halves of one regulation
+    and never collide with each other.
+    """
     bundles: Dict[Any, set[str]] = defaultdict(set)
     for event in _as_events(events):
         if event.type == "arrow" and not _is_missing(event.source):
@@ -459,6 +464,12 @@ def build_events(
                 directions = (arrow,)
             else:
                 raise ValueError(f"Unknown policy_arrow value: {arrow}")
+            # Policies of one sign form a bundle (see `source_bundles`) only
+            # when they point the same way: "<- 2 hr" and "resident only ->"
+            # on one sign are separate regulations that meet at the pole.
+            source = p.source
+            if not p.fixed_extent and not _is_missing(source):
+                source = (source, arrow if explicit else None)
             for direction in directions:
                 events.append(
                     Event(
@@ -466,7 +477,7 @@ def build_events(
                         loc,
                         p.policy,
                         direction,
-                        p.source,
+                        source,
                         p.fixed_extent,
                         explicit,
                         p.key,

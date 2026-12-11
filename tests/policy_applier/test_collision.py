@@ -3,6 +3,7 @@ resolution between the forward and the backward pass."""
 
 import pandas as pd
 import pytest
+from policy_applier.core import process_single_blockface
 from policy_applier.handler_utils import Direction, run_policy_pass
 from policy_applier.handler_utils.collision import (
     are_complements,
@@ -11,7 +12,7 @@ from policy_applier.handler_utils.collision import (
     policy_key,
     time_windows_overlap,
 )
-from policy_applier.handler_utils.handler import source_bundles
+from policy_applier.handler_utils.handler import LocationPolicy, source_bundles
 from policy_applier.handler_utils.policy_defaults import FIRE_HYDRANT_POLICY
 from policy_applier.handler_utils.resolution import resolve_passes
 
@@ -19,6 +20,21 @@ WEEKDAYS = ["mon", "tue", "wed", "thu", "fri"]
 
 NO_PARKING = {"rules": [{"activity": "no parking"}], "priority": 3}
 NO_STOPPING = {"rules": [{"activity": "no stopping"}], "priority": 1}
+NO_STOPPING_EXCEPT_BUS = {
+    "rules": [{"activity": "no stopping", "user_classes_except": ["bus"]}],
+    "priority": 1,
+}
+NO_STOPPING_RUSH_HOUR = {
+    "rules": [{"activity": "no stopping"}],
+    "time_spans": [
+        {
+            "days_of_week": ["mon", "tue", "wed", "thu", "fri"],
+            "time_of_day_start": "07:00",
+            "time_of_day_end": "09:00",
+        }
+    ],
+    "priority": 1,
+}
 TWO_HOUR = {
     "rules": [{"activity": "parking", "max_stay": 2, "max_stay_unit": "hour"}],
     "time_spans": [
@@ -159,6 +175,8 @@ class TestCollide:
             (TWO_HOUR, FIRE_HYDRANT_POLICY, False),  # overlay despite priority 1
             (RES_ONLY, TWO_HOUR_EXCEPT_RES, False),  # complements
             (with_id(TWO_HOUR, "a"), with_id(TWO_HOUR, "b"), False),  # equivalent
+            (NO_STOPPING, NO_STOPPING_EXCEPT_BUS, True),
+            (NO_STOPPING_RUSH_HOUR, NO_STOPPING_EXCEPT_BUS, False),  # time-limited
         ],
     )
     def test_pairs(self, a: dict, b: dict, expected: bool) -> None:
@@ -419,3 +437,38 @@ class TestResolvePasses:
         )
         cov = resolved(ev)
         assert cov["s0"] == sorted([policy_key(TWO_HOUR), policy_key(STREET_CLEANING)])
+
+
+def sign(policy: dict, arrow: str, sign_id: str) -> LocationPolicy:
+    return LocationPolicy(policy, policy_key(policy), arrow, sign_id, False)
+
+
+class TestBlockface:
+    def test_two_directions_on_one_sign_are_not_a_bundle(self) -> None:
+        # "No parking ->" (right: toward the segment before) at A, then one
+        # sign at B with "<- 2 hr" toward the segment before and "no parking
+        # ->" away from it. 2-hr covers only the segment between A and B: the
+        # no parking arrow at A stops it, although sign B also carries no
+        # parking (in the other direction).
+        index = {
+            "A": [sign(NO_PARKING, "right", "sA")],
+            "B": [sign(TWO_HOUR, "right", "sB"), sign(NO_PARKING, "left", "sB")],
+        }
+        block = pd.DataFrame(
+            {
+                "segment_id": ["s0", "s1", "s2"],
+                "segment_seq": [0, 1, 2],
+                "is_left_side_oneway": [False] * 3,
+                "upstream_loc_list": [None, ["A"], ["B"]],
+                "downstream_loc_list": [["A"], ["B"], None],
+            }
+        )
+        out = {
+            r["segment_id"]: [policy_key(p) for p in r["policy_list"]]
+            for r in process_single_blockface(block, index, {})
+        }
+        assert out == {
+            "s0": [policy_key(NO_PARKING)],
+            "s1": [policy_key(TWO_HOUR)],
+            "s2": [policy_key(NO_PARKING)],
+        }
