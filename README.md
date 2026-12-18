@@ -71,7 +71,8 @@ require a `.env` file, database, ArcGIS credentials, or Gemini calls. Generated
 results go to pytest temporary directories. Inputs, expected results, and test
 descriptions under `tests/*/test_data/` belong in Git; downloaded survey data and
 pipeline exports belong in the ignored `inputs/`, `output/`, or `outputs/`
-directories. Other test suites may require external services.
+directories. Boston refresh tests create and remove their temporary runs under `tmp/`.
+Other test suites may require external services.
 
 ## Environment Variables
 
