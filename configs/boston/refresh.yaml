@@ -1,0 +1,38 @@
+# Copy this template for each run and pass its path with --config.
+run_id: "example"
+run_directory: output/boston_example
+# Leave null for local storage, or supply an absolute path or gs:// prefix.
+photo_archive: null
+# Set the approved spending limit before reading or evaluating images.
+model_budget_usd: null
+database: cds
+# Select job IDs from support_audit.json before running support or all.
+support:
+  schema_name: staging
+  blockface_creator: null
+  fire_hydrant: null
+  bus_stop: null
+  parking_meters: null
+cartegraph:
+  ckan_resource_id: 82e683a0-b2bb-4caf-b34c-7a6cbeadba0e
+  max_age_hours: 192
+curb_cuts_enabled: true
+cut_width_unit: feet
+cut_point_meaning: midpoint
+snap_tolerance_ft: 30
+concurrency: 16
+max_retries: 3
+recover_images: true
+quality_gate_required: true
+screen_model:
+  model: gemini-3.8-flash
+  temperature: 0
+  thinking_level: LOW
+  max_output_tokens: 2048
+  media_resolution: MEDIA_RESOLUTION_HIGH
+reader_model:
+  model: gemini-3.8-flash
+  temperature: 0
+  thinking_level: LOW
+  max_output_tokens: 16384
+  media_resolution: MEDIA_RESOLUTION_HIGH
