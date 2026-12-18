@@ -18,6 +18,7 @@ from policy_applier.handler_utils import (
     generate_event_log,
     run_policy_pass,
 )
+from policy_applier.handler_utils.handler import policy_comparison_key
 
 # Session settings
 load_dotenv()
@@ -199,9 +200,18 @@ def process_single_blockface(
     merged["policy_str"] = merged["policy"].apply(
         lambda x: json.dumps(x, sort_keys=True)
     )
+    merged["comparison_key"] = merged["policy"].apply(policy_comparison_key)
+    merged["source_identity"] = merged["policy"].apply(
+        lambda policy: json.dumps(
+            {"policy_id": policy["policy_id"]} if "policy_id" in policy else {},
+            sort_keys=True,
+        )
+    )
     merged = merged.sort_values(
         by=["segment", "policy_str", "priority"]
-    ).drop_duplicates(subset=["segment", "policy_str"], keep="first")
+    ).drop_duplicates(
+        subset=["segment", "comparison_key", "source_identity"], keep="first"
+    )
 
     merged = pd.merge(
         pd.DataFrame({"segment": df_block["segment_id"]}),
