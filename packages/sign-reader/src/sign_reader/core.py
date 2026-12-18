@@ -241,14 +241,15 @@ async def evaluate_image(
     model_opts: GeminiOptions | None = None,
     max_retries: int = 3,
 ) -> Image | None:
-    # Fetch the image
+    # Operational failures must abort the job, not become unusable-photo records.
+    # Only explicit negative image checks and invalid/empty interpretations return None.
     logger = get_logger(__name__)
     try:
         progress.update(task, description=f"Fetching Sign ID: {sign_id}")
         image_bytes = get_image(image_uri)
     except Exception:
-        logger.warning(f"Failed to load {image_uri}:", exc_info=True)
-        return
+        logger.error(f"Failed to load {image_uri}:", exc_info=True)
+        raise
 
     # Pre-process the image
     try:
@@ -262,8 +263,8 @@ async def evaluate_image(
             check_multiple=False,
         )
     except Exception:
-        logger.warning(f"Failed to pre-process {image_uri}:")
-        return
+        logger.error(f"Failed to pre-process {image_uri}:", exc_info=True)
+        raise
 
     if not pre_check[0]:
         logger.warning(f"Image {image_uri} failed pre-check.")
@@ -283,9 +284,9 @@ async def evaluate_image(
             image_uri=image_uri,
             max_retries=max_retries,
         )
-    except Exception as e:
-        logger.warning(f"Failed to parse {image_uri}: {e}", exc_info=True)
-        return
+    except Exception:
+        logger.error(f"Failed to parse {image_uri}:", exc_info=True)
+        raise
 
     if parsed_image is None or not parsed_image.signs:
         logger.warning("Detection empty: No signs extracted")
