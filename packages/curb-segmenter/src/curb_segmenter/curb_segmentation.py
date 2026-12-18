@@ -1229,12 +1229,22 @@ def create_curb_segments_with_parking_asset(
         if len(fractions) < 1:
             continue
 
-        # Add the start/end fraction
+        # Sign boundary markers must precede coincident zero-fraction observations
+        # so boundary filling and tiny merging retain every real sign anchor.
+        fractions["_start_boundary"] = False
         fractions.loc[len(fractions)] = {
             curb_id_col: curb_id,
             "projected_fraction": 0.0,
+            "_start_boundary": True,
         }
-        fractions = fractions.sort_values("projected_fraction")
+        if seg_prefix == "PS":
+            fractions = fractions.sort_values(
+                ["projected_fraction", "_start_boundary"],
+                ascending=[True, False],
+                kind="stable",
+            )
+        else:
+            fractions = fractions.sort_values("projected_fraction")
         fractions["next_frac"] = fractions["projected_fraction"].shift(-1).fillna(1.0)
 
         # Get sign at the end of a segment
@@ -2383,7 +2393,10 @@ def _aggregate_location_list(
                 value = row["downstream_location"]
                 if pd.notna(value):
                     values.append(value)
-    return list(set(values))
+    # The group is in physical segment_seq order. A set scrambles coincident
+    # start/end events across Python processes and can extend a meter around a
+    # merged boundary. Keep the first occurrence in the original curb sequence.
+    return list(dict.fromkeys(values))
 
 
 def merge_tiny_curb_segments(
@@ -2470,6 +2483,15 @@ def merge_tiny_curb_segments(
         & gdf["upstream_location"].isna()
         & gdf["downstream_location"].isna()
     )
+    dropped_blockfaces = [
+        {
+            "blockface_id": str(row.blockface_id),
+            "reason": "existing_asset_free_tiny_blockface",
+            "length_ft": float(row.seg_length),
+            "threshold_ft": float(length_threshold),
+        }
+        for row in gdf.loc[drop_mask].itertuples()
+    ]
     if drop_mask.any():
         gdf = gdf.loc[~drop_mask].copy()
 
@@ -2576,7 +2598,9 @@ def merge_tiny_curb_segments(
     logger.info(f"Tiny segments under {length_threshold} ft were merged")
     logger.info(f"Final segments: {len(out):,}")
 
-    return _remove_none_from_location_lists(out)
+    out = _remove_none_from_location_lists(out)
+    out.attrs["dropped_blockfaces"] = dropped_blockfaces
+    return out
 
 
 def add_merge_group_labels(
