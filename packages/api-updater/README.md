@@ -16,7 +16,7 @@ From the project root, run:
 ```sh
 uv run python -m api_updater
 # Or select a dedicated configuration:
-uv run python -m api_updater --config configs/chinatown/api_updater.yaml
+uv run python -m api_updater --config path/to/api_updater.yaml
 ```
 
 ## 1. Data Acquisition (`extractor.py`)
@@ -85,5 +85,3 @@ The processed datasets are converted into an export dictionary mapping table nam
   - **Appends:** New zone-policy mappings are added (`append_data`).
   - **Deletions:** Expired zone-policy mappings are removed (`delete`).
   - **Upserts:** Core tables (`curb_zones`, `curb_policies`, `curb_policy_rules`, `curb_policy_time_spans`, `curb_policy_rates`) use an `update_or_append` logic based on their primary keys to insert new rows and update modified ones (such as setting an `end_date` for retired zones).
-
-See the [Chinatown runbook](../../docs/chinatown_refresh.md) for the frozen source, reviewed publication workflow and current run status.
