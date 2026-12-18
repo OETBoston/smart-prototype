@@ -18,6 +18,7 @@ from policy_applier.handler_utils import (
     generate_event_log,
     run_policy_pass,
 )
+from policy_applier.handler_utils.handler import policy_comparison_key
 
 # Session settings
 load_dotenv()
@@ -190,7 +191,11 @@ def process_single_blockface(
     merged = pd.concat([fwd_filtered, bwd_filtered])
 
     if len(merged) == 0:
-        return blockface_results
+        # No interpreted rule is still explicit coverage, not a missing result.
+        return [
+            {"segment_id": segment_id, "policy_list": []}
+            for segment_id in df_block["segment_id"]
+        ]
 
     merged["segment"] = pd.Categorical(
         merged["segment"], categories=df_block["segment_id"], ordered=True
@@ -199,9 +204,18 @@ def process_single_blockface(
     merged["policy_str"] = merged["policy"].apply(
         lambda x: json.dumps(x, sort_keys=True)
     )
+    merged["comparison_key"] = merged["policy"].apply(policy_comparison_key)
+    merged["source_identity"] = merged["policy"].apply(
+        lambda policy: json.dumps(
+            {"policy_id": policy["policy_id"]} if "policy_id" in policy else {},
+            sort_keys=True,
+        )
+    )
     merged = merged.sort_values(
         by=["segment", "policy_str", "priority"]
-    ).drop_duplicates(subset=["segment", "policy_str"], keep="first")
+    ).drop_duplicates(
+        subset=["segment", "comparison_key", "source_identity"], keep="first"
+    )
 
     merged = pd.merge(
         pd.DataFrame({"segment": df_block["segment_id"]}),
@@ -252,13 +266,16 @@ def process_segment_policies(
     )
 
     all_blockface_results = []
+    # Resolve small blockface inputs once instead of scanning all Boston assets
+    # for every sign event on every blockface.
+    policy_indices = df_location_policies.groupby("asset_location_id").indices
+    geometry_index = df_geom.set_index("id", drop=False)
 
-    for blockface in track(
-        df_segments["blockface_id"].unique(), description="processing blockfaces"
+    for blockface, group in track(
+        df_segments.groupby("blockface_id", sort=False),
+        description="processing blockfaces",
     ):
-        df_block = df_segments[df_segments["blockface_id"] == blockface].reset_index(
-            drop=True
-        )
+        df_block = group.reset_index(drop=True)
         df_block = df_block.sort_values(by="segment_seq").reset_index(drop=True)
 
         # Validate blockface
@@ -277,18 +294,56 @@ def process_segment_policies(
 
         # Process blockface and collect results
         try:
+            location_ids = {
+                item
+                for column in ("upstream_loc_list", "downstream_loc_list")
+                for values in df_block[column]
+                if values is not None
+                for item in values
+            }
+            indices = [
+                index for loc in location_ids for index in policy_indices.get(loc, [])
+            ]
+            geometry_ids = list(location_ids | set(df_block["segment_id"]))
+            geometries = geometry_index.loc[
+                [key for key in geometry_ids if key in geometry_index.index]
+            ]
             results = process_single_blockface(
-                df_block, df_location_policies, df_geom, feature_lookup
+                df_block,
+                df_location_policies.iloc[indices],
+                geometries.reset_index(drop=True),
+                feature_lookup,
             )
             all_blockface_results.extend(results)
-        # TODO: acceptable continue processing other blockfaces if one fails?
         except Exception as e:
             logger.exception(f"Error processing blockface {blockface}: {e}")
-            continue
+            raise RuntimeError(
+                f"Policy processing failed for blockface {blockface}"
+            ) from e
 
     # Format Final Output
     if all_blockface_results:
         df_final = pd.DataFrame(all_blockface_results)
+        expected = set(df_segments["segment_id"].map(str))
+        actual = df_final["segment_id"].map(str)
+        if actual.duplicated().any() or set(actual) != expected:
+            raise RuntimeError(
+                "Policy processing returned incomplete or duplicate coverage"
+            )
+        covered = df_segments.attrs.get("curb_cut_segments", set())
+        if covered:
+            from copy import deepcopy
+
+            from curb_utils.curb_cuts import CURB_CUT_POLICY
+
+            df_final["policy_list"] = [
+                policies + [deepcopy(CURB_CUT_POLICY)]
+                if str(segment) in covered and CURB_CUT_POLICY not in policies
+                else policies
+                for segment, policies in zip(
+                    df_final["segment_id"], df_final["policy_list"], strict=True
+                )
+            ]
 
         # if true, will output a default "Parking Anytime" policy at low priority
         # on all segments. can be used to ensure that parking is allowed at a

@@ -532,7 +532,13 @@ def merge_adjacent_lines(
         all_candidates[id_col + "_left"] != all_candidates[id_col + "_right"]
     ]
     # Only keep overlapping points of the same specified dissolve_cols
-    for col in dissolve_cols:
+    # A route can continue onto another street through an intersection (for
+    # example Washington -> Dudley). Keep that boundary even when route and
+    # side match. This does not infer intersections from bends alone.
+    merge_columns = list(dissolve_cols)
+    if "street_name" in gdf.columns and "street_name" not in merge_columns:
+        merge_columns.append("street_name")
+    for col in merge_columns:
         all_candidates = all_candidates[
             all_candidates[col + "_left"] == all_candidates[col + "_right"]
         ]
@@ -540,7 +546,9 @@ def merge_adjacent_lines(
     # Create a list of chains
     chains = chain_curbs(all_candidates)
 
-    merged_lines_gdf = gpd.GeoDataFrame([])
+    merged_lines_gdf = gpd.GeoDataFrame(
+        columns=[id_col, "geometry"], geometry="geometry", crs=gdf.crs
+    )
     gdf_copy = gdf.set_index(id_col)
 
     # Iterate for each chained group and create new geometries

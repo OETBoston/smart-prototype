@@ -60,6 +60,7 @@ class CurbSegmenterConfig(BaseModel):
         fire_hydrant: UUID | Literal["auto"] | None = Field(None)
         bus_stop: UUID | Literal["auto"] | None = Field(None)
         parking_meters: UUID | Literal["auto"] | None = Field(None)
+        curb_cut: UUID | Literal["auto"] | None = Field(None)
 
     source_jobs: Jobs
 

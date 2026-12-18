@@ -1,4 +1,4 @@
-from google.genai.types import ThinkingLevel
+from google.genai.types import MediaResolution, ThinkingLevel
 from pydantic import BaseModel, Field, model_validator
 
 # Useful Defaults for Sign Reader
@@ -27,6 +27,8 @@ class GeminiOptions(ModelOptions):
     )
     include_thoughts: bool | None = Field(default=_GEMINI_DEFAULTS["include_thoughts"])
     mock_ai: bool = Field(default=_GEMINI_DEFAULTS["mock_ai"])
+    media_resolution: MediaResolution | None = None
+    max_output_tokens: int | None = Field(None, gt=0)
 
     @model_validator(mode="after")
     def validate_thinking_level(self) -> "GeminiOptions":
@@ -40,7 +42,9 @@ class GeminiOptions(ModelOptions):
         if model.startswith("gemini-2") and self.thinking_level:
             self.thinking_level = None
         # Gemini 3 Pro Models don't support "minimimal". Reset to Low.
-        elif model.endswith("-pro") and self.thinking_level == ThinkingLevel.MINIMAL:
+        elif (
+            model.endswith("-pro") or model.startswith("gemini-3.8")
+        ) and self.thinking_level == ThinkingLevel.MINIMAL:
             self.thinking_level = ThinkingLevel.LOW
 
         return self
