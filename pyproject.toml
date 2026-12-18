@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "A project to organize Boston's Curb data"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = ["api-updater", "curb-utils", "blockface-creator", "curb-segmenter", "sign-reader", "policy-applier"]
+dependencies = ["api-updater", "curb-utils", "blockface-creator", "curb-segmenter", "sign-reader", "policy-applier", "openpyxl>=3.1.5"]
 
 [dependency-groups]
 dev = [
