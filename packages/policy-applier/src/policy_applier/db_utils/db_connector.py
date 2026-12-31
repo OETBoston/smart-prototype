@@ -111,6 +111,20 @@ def read_policy_applier_tables(
         df_nonsign_features = db.get_data(
             "nonsign_features", columns=["feature_location", "feature_type"]
         )
+        from sqlalchemy import inspect
+
+        if inspect(db.connection).has_table("curb_segment_features", schema=db_schema):
+            cuts = db.get_data(
+                "nonsign_features",
+                columns=["feature_id"],
+                filter="feature_type = 'curb_cut'",
+            )
+            links = db.get_data("curb_segment_features")
+            df_segments.attrs["curb_cut_segments"] = set(
+                links.loc[
+                    links["feature_id"].isin(cuts["feature_id"]), "segment_id"
+                ].map(str)
+            )
 
     return (
         df_segments,

@@ -143,6 +143,8 @@ celerybeat.pid
 
 # Environments
 .env
+.env.local
+.env.*.local
 .envrc
 .venv
 env/
@@ -222,6 +224,12 @@ docs/cds-implementation/site
 
 # Local pipeline artifacts
 output/
+/tmp/
+/logs/
+/.local-archive/
+
+# Local JavaScript dependencies
+node_modules/
 
 # Generated test outputs; inputs and expected results remain versioned.
 /tests/curb_segmenter/test_data/*/curb_segments.geojson

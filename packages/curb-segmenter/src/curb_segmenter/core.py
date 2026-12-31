@@ -46,6 +46,27 @@ def load_data(config: CurbSegmenterConfig) -> tuple:
         config=config.model_dump(),
         target_crs=config.proj_crs,
     )
+    if config.source_jobs.curb_cut is not None:
+        from curb_utils.db_utils import SmartCurbDB
+
+        with SmartCurbDB(dbname=config.db_name, schema=config.db_schema) as db:
+            points = db.get_data(
+                "asset_locations",
+                geom_col="location",
+                filter=f"job_id = '{config.source_jobs.curb_cut}'",
+            )
+            cuts = db.get_data(
+                "nonsign_features",
+                filter="feature_type = 'curb_cut'",
+                columns=["feature_id", "feature_location", "width_ft"],
+            )
+        asset_dict["curb_cut"] = gpd.GeoDataFrame(
+            cuts.merge(
+                points, left_on="feature_location", right_on="asset_location_id"
+            ),
+            geometry="location",
+            crs=points.crs,
+        )
     return curbs, asset_dict
 
 
@@ -54,7 +75,8 @@ def run_curb_segmentation_pipeline(
     curbs: gpd.GeoDataFrame,
     asset_dict: dict,
     test_mode: bool = False,
-) -> None:
+    write_outputs: bool = True,
+) -> gpd.GeoDataFrame:
     segment_id_cols = []
     # Clean curb lines
     clean_curbs_gdf = cs.clean_curb_geometries(
@@ -106,10 +128,29 @@ def run_curb_segmentation_pipeline(
         length_threshold=config.tiny_seg_threshold_ft,
         asset_dict=asset_dict,
     )
+    dropped_blockfaces = curb_segments.attrs.get("dropped_blockfaces", [])
+
+    if config.source_jobs.curb_cut is not None:
+        from curb_utils.curb_cuts import overlay_curb_cuts
+
+        if "curb_cut" not in asset_dict:
+            raise ValueError("Configured curb-cut job requires its feature input")
+        curb_segments, memberships, cut_audit = overlay_curb_cuts(
+            curb_segments, curbs, asset_dict["curb_cut"], config.snap_tolerance_ft
+        )
+        curb_segments.attrs["cut_memberships"] = memberships
+        curb_segments.attrs["cut_audit"] = cut_audit
+
+    curb_segments.attrs["dropped_blockfaces"] = dropped_blockfaces
+
+    if not write_outputs:
+        return curb_segments
 
     # Write curb segments to database
     io_utils.write_curb_segments_to_db(
-        gdf=curb_segments,
+        gdf=curb_segments.drop(
+            columns=["source_segment_id", "curb_cut_feature_ids"], errors="ignore"
+        ),
         dbname=config.db_name,
         schema=config.db_schema,
         job_id=job_id,
@@ -130,6 +171,13 @@ def run_curb_segmentation_pipeline(
         output_crs=config.output_crs,
         test=test_mode,
     )
+    if config.source_jobs.curb_cut is not None and not config.debug_mode:
+        from curb_utils.db_utils import SmartCurbDB
+
+        with SmartCurbDB(dbname=config.db_name, schema=config.db_schema) as db:
+            if not memberships.empty:
+                db.append_data("curb_segment_features", memberships)
+    return curb_segments
 
 
 def curb_segmenter(config: CurbSegmenterConfig) -> None:

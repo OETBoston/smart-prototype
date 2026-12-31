@@ -50,6 +50,7 @@ def _setup_gemini_call_configs(
     response_schema: Type[BaseModel] | None = None,
     response_mime_type: str = "text/plain",
     model_opts: GeminiOptions | None = None,
+    use_json_schema: bool = False,
 ) -> tuple[GeminiOptions, GenerateContentConfig]:
     """
     Internal helper function to set up Gemini call configs, including handling defaults
@@ -68,7 +69,14 @@ def _setup_gemini_call_configs(
         system_instruction=system_instruction,
         response_mime_type=response_mime_type,
         temperature=model_opts.temperature,
-        response_schema=response_schema,
+        response_schema=response_schema if not use_json_schema else None,
+        response_json_schema=(
+            response_schema.model_json_schema()
+            if use_json_schema and response_schema is not None
+            else None
+        ),
+        media_resolution=model_opts.media_resolution,
+        max_output_tokens=model_opts.max_output_tokens,
         thinking_config=genai.types.ThinkingConfig(
             include_thoughts=model_opts.include_thoughts,
             thinking_level=model_opts.thinking_level,
@@ -93,6 +101,7 @@ async def call_gemini_client_aio(
     response_schema: Type[BaseModel] | None = None,
     response_mime_type: str = "text/plain",
     model_opts: GeminiOptions | None = None,
+    use_json_schema: bool = False,
 ) -> GenerateContentResponse:
     """Call the gemini client in asyncio mode
 
@@ -118,6 +127,7 @@ async def call_gemini_client_aio(
         response_schema=response_schema,
         response_mime_type=response_mime_type,
         model_opts=model_opts,
+        use_json_schema=use_json_schema,
     )
 
     if model_opts.mock_ai:

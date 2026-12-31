@@ -1,7 +1,8 @@
 import json
 import uuid
+from copy import deepcopy
 from enum import StrEnum
-from typing import Any, Dict
+from typing import Dict
 
 import geopandas as gpd
 import pandas as pd
@@ -15,6 +16,14 @@ class Direction(StrEnum):
     AWAY = "AWAY"
 
 
+def policy_comparison_key(policy: dict) -> str:
+    """Compare rules exactly, ignoring only their top-level source identifier."""
+    return json.dumps(
+        {key: value for key, value in policy.items() if key != "policy_id"},
+        sort_keys=True,
+    )
+
+
 def run_policy_pass(events_df: gpd.GeoDataFrame) -> pd.DataFrame:
     """Runs a directional pass to determine active policies for each segment.
 
@@ -26,27 +35,35 @@ def run_policy_pass(events_df: gpd.GeoDataFrame) -> pd.DataFrame:
         pd.DataFrame: A dataframe with columns ['segment', 'policy', 'priority'].
     """
     results = []
-    active_policies: Dict[str, Any] = {}  # policy_id -> geometry
+    active_policies: dict[str, dict[str, dict]] = {}
+    boundary_sources: dict[str, dict[str, dict]] = {}
 
     for _, row in events_df.iterrows():
-        pol = json.dumps(row["policy"])
         if row["type"] == "segment":
-            for policy_str, _ in active_policies.items():
-                parsed_policy = json.loads(policy_str)
-                priority = parsed_policy.get("priority")
-                results.append(
-                    {
-                        "segment": row["id"],
-                        "policy": parsed_policy,
-                        "priority": priority,
-                    }
-                )
+            for key, sources in active_policies.items():
+                # Sequential arrow events still decide whether a group is active.
+                # If reopened at this boundary, retain every local starting source
+                # (including equivalent both/no-arrow signs at the same location).
+                sources.update(boundary_sources.get(key, {}))
+                for policy in sources.values():
+                    results.append(
+                        {
+                            "segment": row["id"],
+                            "policy": deepcopy(policy),
+                            "priority": policy.get("priority"),
+                        }
+                    )
+            boundary_sources.clear()
         elif row["type"] == "arrow":
-            direct, geom = row["direction"], row["geometry"]
+            policy = row["policy"]
+            key = policy_comparison_key(policy)
+            direct = row["direction"]
             if direct == Direction.TOWARD:
-                active_policies.pop(pol, None)
+                active_policies.pop(key, None)
             elif direct == Direction.AWAY:
-                active_policies[pol] = geom
+                source = json.dumps(policy, sort_keys=True)
+                active_policies.setdefault(key, {})[source] = policy
+                boundary_sources.setdefault(key, {})[source] = policy
 
     return pd.DataFrame(results, columns=["segment", "policy", "priority"])
 

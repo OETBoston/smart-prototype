@@ -23,7 +23,7 @@ def get_image_from_url(image_url: str) -> bytes:
     Returns:
         bytes: Image data in bytes format.
     """
-    response = requests.get(image_url)
+    response = requests.get(image_url, timeout=(15, 120))
     response.raise_for_status()
     return response.content
 
